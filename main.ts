@@ -1,52 +1,140 @@
 'use strict';
 // Fastest Bulk IBAN Checksum Validator (Node.js 22, plain JS in main.ts).
 //
-// One pass over the input bytes. A 256-entry table classifies each byte:
+// Each line is handled in two phases over the raw input bytes. A
+// 256-entry table classifies every byte:
 //   0..9   digit, value is the digit
 //   10..35 letter A-Z / a-z, value is the IBAN number for the letter
-//   -1     space (skipped wherever it appears)
-//   -2     LF, end of line
-//   -3     anything else (punctuation, bytes >= 0x80, ...): never valid
+//   36     space (skipped wherever it appears)
+//   37     LF, end of line
+//   38     anything else (punctuation, bytes >= 0x80, ...): never valid
 //
-// The checksum moves the first four characters to the end. Instead of
-// rearranging, the body (characters from position 4 on) is accumulated
-// into a running mod-97 value as it streams past, while the head
-// (two letters + two check digits = six decimal digits once expanded)
-// is kept aside. The full number is body * 10^6 + head, and
-// 10^6 mod 97 = 27, so a line is valid exactly when
-// (bodyMod * 27 + head) % 97 === 1, given the length and pattern hold.
+// Phase one reads the four head characters (two letters, then two
+// check digits), skipping spaces. Any failure there settles the line
+// at once: fewer than two leading letters answers XX INVALID, a bad
+// check digit answers CC INVALID, and the rest of the line is skipped
+// with Buffer.indexOf instead of being walked byte by byte.
 //
-// As soon as a line is known to be invalid (a non-letter among the
-// first two characters, a letter among the check digits, a bad byte,
-// or a 35th character), its answer is written and the rest of the line
-// is skipped with Buffer.indexOf instead of being walked byte by byte.
+// Phase two is a tight body loop. The checksum moves the head to the
+// end of the number, so the body is accumulated on its own and the
+// head (six decimal digits once expanded) is combined at the end:
+// the full number is body * 10^6 + head and 10^6 mod 97 = 27, hence
+// valid exactly when (bodyMod * 27 + head) % 97 === 1, given the
+// length and pattern hold. Instead of multiply-and-reduce per
+// character, TRANS[mod * 36 + v] holds the next remainder (times 36,
+// so the running value is already the next row offset): one table
+// load per body character, no digit/letter branch, no reduction
+// branch. A 31st body character makes the line too long whatever
+// follows, so it is answered and skipped the same way.
 
 const fs = require('fs');
 
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-const inName = fs.readdirSync(inDir).find((f) => f.endsWith('.in'));
+// The input directory holds exactly one file.
+const inName = fs.readdirSync(inDir)[0];
 const buf = fs.readFileSync(inDir + '/' + inName);
 const n = buf.length;
 
-const T = new Int8Array(256).fill(-3);
+const T = new Uint8Array(256).fill(38);
 for (let d = 0; d < 10; d++) T[48 + d] = d;
 for (let c = 0; c < 26; c++) {
   T[65 + c] = 10 + c;
   T[97 + c] = 10 + c;
 }
-T[32] = -1;
-T[10] = -2;
+T[32] = 36;
+T[10] = 37;
 
-// Output is 9 bytes ("CC VALID\n") or 11 bytes ("CC INVALID\n") per
-// line. Typical lines are far longer than that, so the input size is
-// a safe first allocation; emit() grows it if short lines overflow.
-let cap = n > 65536 ? n : 65536;
+// TRANS[mod * 36 + v] = nextMod * 36, where a digit advances the
+// number by one decimal place and a letter by two.
+const TRANS = new Uint16Array(97 * 36);
+for (let m = 0; m < 97; m++) {
+  for (let v = 0; v < 36; v++) {
+    TRANS[m * 36 + v] = ((v < 10 ? m * 10 + v : m * 100 + v) % 97) * 36;
+  }
+}
+
+// Answers are 9 bytes ("CC VALID\n") or 11 bytes ("CC INVALID\n").
+// The first allocation covers the expected line counts outright, so
+// short-line inputs never pay for growth copies; the grow path below
+// keeps larger inputs correct.
+let cap = n > 2097152 ? n : 2097152;
 let out = Buffer.allocUnsafe(cap);
 let o = 0;
+let i = 0;
 
-function emit(c0, c1, valid) {
+while (i < n) {
+  let c0 = 88; // 'X'
+  let c1 = 88; // 'X'
+  let valid = false;
+  let head = 0;
+  let v;
+
+  // Head character 0: must be a letter.
+  do { v = T[buf[i++]]; } while (v === 36);
+  if (v >= 10 && v < 36) {
+    c0 = 55 + v;
+    head = v;
+    // Head character 1: must be a letter.
+    do { v = T[buf[i++]]; } while (v === 36);
+    if (v >= 10 && v < 36) {
+      c1 = 55 + v;
+      head = head * 100 + v;
+      // Head character 2: must be a check digit.
+      do { v = T[buf[i++]]; } while (v === 36);
+      if (v < 10) {
+        head = head * 10 + v;
+        // Head character 3: must be a check digit.
+        do { v = T[buf[i++]]; } while (v === 36);
+        if (v < 10) {
+          head = head * 10 + v;
+          // Body: 11..30 more characters for a total length of
+          // 15..34. base is bodyMod * 36 throughout.
+          let base = 0;
+          let cnt = 0;
+          for (;;) {
+            v = T[buf[i++]];
+            if (v < 36) {
+              base = TRANS[base + v];
+              if (++cnt > 30) {
+                const nl = buf.indexOf(10, i);
+                i = nl === -1 ? n : nl + 1;
+                break;
+              }
+            } else if (v === 36) {
+              continue;
+            } else if (v === 37 || i > n) {
+              // LF, or the input ended without one: judge the line.
+              valid = cnt >= 11 && ((base / 36) * 27 + head) % 97 === 1;
+              break;
+            } else {
+              const nl = buf.indexOf(10, i);
+              i = nl === -1 ? n : nl + 1;
+              break;
+            }
+          }
+        } else if (v !== 37) {
+          const nl = buf.indexOf(10, i);
+          i = nl === -1 ? n : nl + 1;
+        }
+      } else if (v !== 37) {
+        const nl = buf.indexOf(10, i);
+        i = nl === -1 ? n : nl + 1;
+      }
+    } else {
+      // One leading letter only: the answer is XX, not the letter.
+      c0 = 88;
+      if (v !== 37) {
+        const nl = buf.indexOf(10, i);
+        i = nl === -1 ? n : nl + 1;
+      }
+    }
+  } else if (v !== 37) {
+    const nl = buf.indexOf(10, i);
+    i = nl === -1 ? n : nl + 1;
+  }
+
   if (o + 11 > cap) {
     const bigger = Buffer.allocUnsafe(cap * 2);
     out.copy(bigger, 0, 0, o);
@@ -77,74 +165,5 @@ function emit(c0, c1, valid) {
   }
 }
 
-// Per-line state, reset after every answer.
-let pos = 0; // non-space characters seen on this line
-let c0 = 88; // 'X'
-let c1 = 88; // 'X'
-let head = 0; // first four characters expanded to decimal digits
-let mod = 0; // body value mod 97 so far
-
-let i = 0;
-while (i < n) {
-  const v = T[buf[i++]];
-  if (v >= 0) {
-    if (pos >= 4) {
-      mod = v < 10 ? mod * 10 + v : mod * 100 + v;
-      if (mod > 10000000) mod %= 97;
-      pos++;
-      if (pos > 34) {
-        // 35th character: too long whatever follows.
-        emit(c0, c1, false);
-        const nl = buf.indexOf(10, i);
-        i = nl === -1 ? n : nl + 1;
-        pos = 0; c0 = 88; c1 = 88; head = 0; mod = 0;
-      }
-    } else if (pos < 2) {
-      if (v < 10) {
-        // Digit where a leading letter must be.
-        emit(88, 88, false);
-        const nl = buf.indexOf(10, i);
-        i = nl === -1 ? n : nl + 1;
-        pos = 0; c0 = 88; c1 = 88; head = 0; mod = 0;
-      } else {
-        if (pos === 0) c0 = 55 + v; else c1 = 55 + v;
-        head = head * 100 + v;
-        pos++;
-      }
-    } else {
-      // Positions 2 and 3: check digits, digits only.
-      if (v >= 10) {
-        emit(c0, c1, false);
-        const nl = buf.indexOf(10, i);
-        i = nl === -1 ? n : nl + 1;
-        pos = 0; c0 = 88; c1 = 88; head = 0; mod = 0;
-      } else {
-        head = head * 10 + v;
-        pos++;
-      }
-    }
-  } else if (v === -2) {
-    // End of line. Length 15..34 and pattern already enforced by the
-    // state machine; only the checksum and the short cases remain.
-    // pos < 2 (empty / spaces-only / one letter) has c1 still 'X' but
-    // must answer XX, and pos 2..14 is too short.
-    if (pos >= 15) {
-      emit(c0, c1, (mod * 27 + head) % 97 === 1);
-    } else if (pos >= 2) {
-      emit(c0, c1, false);
-    } else {
-      emit(88, 88, false);
-    }
-    pos = 0; c0 = 88; c1 = 88; head = 0; mod = 0;
-  } else if (v === -3) {
-    // Punctuation or a non-ASCII byte: invalid wherever it sits.
-    if (pos >= 2) emit(c0, c1, false); else emit(88, 88, false);
-    const nl = buf.indexOf(10, i);
-    i = nl === -1 ? n : nl + 1;
-    pos = 0; c0 = 88; c1 = 88; head = 0; mod = 0;
-  }
-  // v === -1: space, skipped.
-}
-
-const outName = inName.slice(0, -3) + '.out';
-fs.writeFileSync(outDir + '/' + outName, out.subarray(0, o));
+fs.writeFileSync(outDir + '/' + inName.slice(0, -3) + '.out',
+                 out.subarray(0, o));
